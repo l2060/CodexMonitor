@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="src/CodexMonitor/CodexMonitor.csproj" />
+  <Project Path="tests/CodexMonitor.Tests/CodexMonitor.Tests.csproj" />
+</Solution>

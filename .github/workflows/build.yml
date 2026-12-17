@@ -1,0 +1,21 @@
+name: Windows build
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+      - name: Build solution
+        run: dotnet build CodexMonitor.slnx -c Release -warnaserror
+      - name: Run offline checks
+        run: dotnet run --project tests/CodexMonitor.Tests -c Release --no-build
+      - name: Publish Windows x64
+        run: dotnet publish src/CodexMonitor -c Release --no-build -o artifacts/CodexMonitor

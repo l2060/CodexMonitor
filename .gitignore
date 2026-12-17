@@ -1,0 +1,19 @@
+**/bin/
+**/obj/
+artifacts/
+.vs/
+*.user
+*.suo
+
+# Local review records and developer settings
+/docs/local/
+.idea/
+*.userosscache
+*.sln.docstates
+TestResults/
+.env
+.env.*
+!.env.example
+*.pfx
+*.key
+identity.bin
