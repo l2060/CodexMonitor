@@ -26,14 +26,28 @@ internal static partial class Tests
         manager.Set(true);
         File.AppendAllText(path, "\n# user addition");
         var mock = Path.Combine(temp.Folder, "codex.ps1");
+        File.WriteAllText(mock, """
+            if (($args -join ' ') -ne 'login status') { exit 1 }
+            [Console]::Error.WriteLine('Logged in using ChatGPT')
+            exit 0
+            """);
+        var login = new ProcessStartInfo("pwsh.exe") { UseShellExecute = false };
+        login.ArgumentList.Add("-NoProfile");
+        login.ArgumentList.Add("-File");
+        login.ArgumentList.Add(mock);
+        login.Environment.Clear();
+        login.Environment["SystemRoot"] = Environment.GetEnvironmentVariable("SystemRoot");
+        Check(Codex.UsesChatGpt(login), "detect ChatGPT from CLI login status");
         File.WriteAllText(mock, "Write-Output ('native:' + ($args -join '|')); exit 17");
         var pi = new ProcessStartInfo("pwsh.exe") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
+        pi.StandardOutputEncoding = pi.StandardErrorEncoding = Encoding.UTF8;
         pi.Environment["PROFILE_UNDER_TEST"] = path;
         pi.Environment["PATH"] = temp.Folder;
         pi.ArgumentList.Add("-NoProfile");
         pi.ArgumentList.Add("-Command");
         pi.ArgumentList.Add("""
             $ErrorActionPreference = 'Stop'
+            [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
             . $env:PROFILE_UNDER_TEST
             if ((Get-Command codex).CommandType -ne 'Function') {throw 'no function'}
             codex resume --last -C 'D:\my project' '中文'

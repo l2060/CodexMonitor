@@ -12,6 +12,22 @@ internal static partial class Tests
         Check(Codex.Provider(original,[])=="custom" && Codex.Provider(original.Replace("custom","office-2"),[])=="office-2"
             && Codex.Provider(original+"\nbase_url='https://example.invalid'",[])==null && Codex.Provider(original,["--profile","work"])==null,
             "provider detection and fallback");
+        Check(Codex.Provider("", []) == "openai" &&
+            Codex.Provider("model='gpt-6.3-astra'", []) == "openai" &&
+            Codex.Provider("", ["exec", "Explain model_provider and openai_base_url"]) == "openai" &&
+            Codex.Provider("model_provider='openai'", []) == "openai",
+            "default and explicit built-in provider");
+        Check(Codex.Provider("[model_providers.codex-monitor]\nenv_key='OTHER_KEY'", []) == null &&
+            Codex.Provider("openai_base_url='https://example.invalid'", []) == null &&
+            Codex.Provider("chatgpt_base_url='https://example.invalid'", []) == null &&
+            Codex.Provider("profile='work'", []) == null &&
+            Codex.Provider("", ["-pwork"]) == null &&
+            Codex.Provider("", ["--config=model_providers.codex-monitor.base_url='https://example.invalid'"]) == null &&
+            Codex.Provider("", ["-cmodel_provider='other'"]) == null &&
+            Codex.Provider("", ["-c", "openai_base_url='https://example.invalid'"]) == null &&
+            Codex.Provider("", ["--oss"]) == null &&
+            Codex.Provider("model_provider='unknown'", []) == null,
+            "do not replace alternate endpoints, profiles or existing providers");
         var q = JsonDocument.Parse("""{"rateLimitsByLimitId":{"codex":{"primary":{"usedPercent":18,"windowDurationMins":300,"resetsAt":1900000000},"secondary":{"usedPercent":68,"windowDurationMins":10080,"resetsAt":1900000100}}},"ordinaryUsageAllowed":false}""");
         var parsed = QuotaService.Parse(q.RootElement);
         Check(parsed.Windows.Length == 2 && parsed.Windows[0].Remaining == 32 && parsed.Allowed == false && parsed.Windows[1].Reset?.ToUnixTimeSeconds() == 1900000000, "quota windows / server flag");

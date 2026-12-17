@@ -191,13 +191,9 @@ internal static partial class Tests
             [analytics]
             enabled=false
             """;
-        await File.WriteAllTextAsync(Path.Combine(home, "config.toml"), config, ct);
         await File.WriteAllTextAsync(Path.Combine(home, "auth.json"), "{\"OPENAI_API_KEY\":\"local-test-placeholder\"}", ct);
-        foreach (bool websocket in new[] { true, false })
+        ProcessStartInfo IsolatedCli()
         {
-            string current = websocket ? config : config.Replace("custom","office-2");
-            await File.WriteAllTextAsync(Path.Combine(home,"config.toml"),current,ct);
-            string provider = Codex.Provider(current,[])!;
             var pi = Codex.StartInfo();
             pi.WorkingDirectory = home;
             foreach (var key in pi.Environment.Keys.ToArray())
@@ -206,9 +202,20 @@ internal static partial class Tests
             pi.Environment["CODEX_CI"] = "1";
             pi.Environment["HTTP_PROXY"] = pi.Environment["HTTPS_PROXY"] = pi.Environment["ALL_PROXY"] = "http://127.0.0.1:1";
             pi.Environment["NO_PROXY"] = "127.0.0.1,localhost";
+            return pi;
+        }
+        Check(!Codex.UsesChatGpt(IsolatedCli()), "API key login stays on the original CLI");
+        foreach (var (current, websocket) in new[] {
+            (config, true), (config.Replace("custom","office-2"), false),
+            ("model='gpt-6.3-astra'", true), ("model_provider='openai'", false) })
+        {
+            await File.WriteAllTextAsync(Path.Combine(home,"config.toml"),current,ct);
+            string provider = Codex.Provider(current,[])!;
+            string active = provider == "openai" ? Codex.MonitorProvider : provider;
+            var pi = IsolatedCli();
             Codex.Configure(pi, identity, port, provider, ["exec","--ephemeral","--skip-git-repo-check","-s","read-only",
-                "-c",$"model_providers.{provider}.request_max_retries=0","-c",$"model_providers.{provider}.stream_max_retries=0",
-                "-c",$"model_providers.{provider}.supports_websockets="+(websocket?"true":"false"),
+                "-c",$"model_providers.{active}.request_max_retries=0","-c",$"model_providers.{active}.stream_max_retries=0",
+                ..websocket ? Array.Empty<string>() : new[] { "-c", $"model_providers.{active}.supports_websockets=false" },
                 "-m","gpt-6.3-astra","--json","Reply ok"]);
             pi.RedirectStandardOutput = pi.RedirectStandardError = pi.RedirectStandardInput = pi.CreateNoWindow = true;
             int count = state.Read().History.Length;

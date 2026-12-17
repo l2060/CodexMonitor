@@ -11,6 +11,7 @@ internal static class Codex
     internal const string ReadyName = @"Local\CodexMonitor.Ready.v1";
     internal const string SingleName = @"Local\CodexMonitor.App.v1";
     internal const string ShowName = @"Local\CodexMonitor.Show.v1";
+    internal const string MonitorProvider = "codex-monitor";
     public static string Launcher => Path.Combine(AppContext.BaseDirectory, "codex-mon.cmd");
     public static string LaunchCommand => File.Exists(Launcher) ? "& '" + Launcher.Replace("'", "''") + "'"
         : "Start-Process -NoNewWindow -Wait -FilePath '" + Environment.ProcessPath!.Replace("'", "''") + "' -ArgumentList '--codex'";
@@ -61,7 +62,16 @@ internal static class Codex
         var noProxy = Environment.GetEnvironmentVariable("NO_PROXY");
         info.Environment["NO_PROXY"] = string.IsNullOrWhiteSpace(noProxy) ? "127.0.0.1,localhost" : noProxy + ",127.0.0.1,localhost";
         info.ArgumentList.Add("--no-daemon");
-        // Preserve provider identity, model, login, transport and other provider headers.
+        // The CLI reserves "openai" and rejects model_providers.openai.* overrides.
+        if (provider == "openai")
+        {
+            provider = MonitorProvider;
+            AddConfig($"model_provider=\"{provider}\"");
+            AddConfig($"model_providers.{provider}.name=\"OpenAI\"");
+            AddConfig($"model_providers.{provider}.requires_openai_auth=true");
+            AddConfig($"model_providers.{provider}.wire_api=\"responses\"");
+            AddConfig($"model_providers.{provider}.supports_websockets=true");
+        }
         AddConfig($"model_providers.{provider}.base_url=\"https://127.0.0.1:{port}/backend-api/codex\"");
         AddConfig($"model_providers.{provider}.env_http_headers.{LocalIdentity.Header}=\"{LocalIdentity.KeyVariable}\"");
         foreach (string arg in args) info.ArgumentList.Add(arg);
@@ -91,19 +101,43 @@ internal static class Codex
 
     // Reserved pre-launch status. Once Codex starts, never replay a user command.
     internal const int UseOriginal = 17891;
-    // Keep each host's provider ID. Incompatible deployments use the unmodified CLI.
+    // Keep custom provider IDs. Incompatible deployments use the unmodified CLI.
     internal static string? Provider(string config, string[] args)
     {
-        if (args.Any(arg => arg is "--oss" or "--profile" or "-p" or "--ignore-user-config"
-            || arg.StartsWith("--profile=", StringComparison.Ordinal)
-            || arg.Contains("model_provider", StringComparison.Ordinal))) return null;
+        for (int i = 0; i < args.Length && args[i] != "--"; i++)
+        {
+            var arg = args[i];
+            if (arg is "--oss" or "--profile" or "--ignore-user-config" ||
+                arg.StartsWith("--profile=", StringComparison.Ordinal) ||
+                arg.StartsWith("-p", StringComparison.Ordinal)) return null;
+            // Only inspect configuration flags, never the user's prompt.
+            string? setting = arg switch
+            {
+                "-c" or "--config" when i + 1 < args.Length => args[++i],
+                _ when arg.StartsWith("--config=", StringComparison.Ordinal) => arg[9..],
+                _ when arg.StartsWith("-c", StringComparison.Ordinal) => arg[2..].TrimStart('='),
+                _ => null
+            };
+            if (setting?.Split(['.', '='], 2)[0].Trim().Trim('"', '\'') is
+                "model_provider" or "model_providers" or "openai_base_url" or "chatgpt_base_url" or "profile")
+                return null;
+        }
         var doc = Tomlyn.Toml.Parse(config);
         if (doc.HasErrors) return null;
         var root = doc.ToModel();
-        if (!root.TryGetValue("model_provider", out var id) || id is not string name ||
-            name.Length == 0 || name == "openai" ||
+        if (root.ContainsKey("profile") || root.ContainsKey("chatgpt_base_url") || root.ContainsKey("openai_base_url"))
+            return null;
+        root.TryGetValue("model_providers", out var table);
+        if (!root.TryGetValue("model_provider", out var id) || id is "openai")
+        {
+            // Avoid merging credentials or headers from a pre-existing provider.
+            if (table != null && (table is not Tomlyn.Model.TomlTable entries ||
+                entries.ContainsKey(MonitorProvider) || entries.ContainsKey("openai"))) return null;
+            return "openai";
+        }
+        if (id is not string name || name.Length == 0 ||
             !name.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_') ||
-            !root.TryGetValue("model_providers", out var table) || table is not Tomlyn.Model.TomlTable providers ||
+            table is not Tomlyn.Model.TomlTable providers ||
             !providers.TryGetValue(name, out var value) || value is not Tomlyn.Model.TomlTable provider ||
             !provider.TryGetValue("requires_openai_auth", out var auth) || auth is not true) return null;
         foreach (var key in provider.Keys)
@@ -117,6 +151,29 @@ internal static class Codex
         return name;
     }
 
+    // The built-in provider also supports API keys. Only route ChatGPT sessions
+    // to the ChatGPT backend, without opening the user's credential file.
+    internal static bool UsesChatGpt(ProcessStartInfo info)
+    {
+        foreach (var key in new[] { "OPENAI_BASE_URL", "OPENAI_API_KEY", "CODEX_API_KEY" })
+            if (info.Environment.TryGetValue(key, out var value) && !string.IsNullOrWhiteSpace(value)) return false;
+        info.ArgumentList.Add("login");
+        info.ArgumentList.Add("status");
+        info.CreateNoWindow = info.RedirectStandardInput = info.RedirectStandardOutput = info.RedirectStandardError = true;
+        using var process = Process.Start(info) ?? throw new InvalidOperationException();
+        process.StandardInput.Close();
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        if (!process.WaitForExit(3000))
+        {
+            process.Kill(true);
+            return false;
+        }
+        return process.ExitCode == 0 && (IsChatGpt(stderr.Result) || IsChatGpt(stdout.Result));
+
+        static bool IsChatGpt(string output) => output.Split('\n').Any(line => line.Trim() == "Logged in using ChatGPT");
+    }
+
     internal static int Run(string[] args, bool optional = false)
     {
         // Attach to the caller's terminal. With redirected stdin/stdout, keep the
@@ -128,8 +185,8 @@ internal static class Codex
             var home = Environment.GetEnvironmentVariable("CODEX_HOME") ??
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex");
             var config = Path.Combine(home, "config.toml");
-            var provider = File.Exists(config) ? Provider(File.ReadAllText(config), args) : null;
-            if (provider == null)
+            var provider = Provider(File.Exists(config) ? File.ReadAllText(config) : "", args);
+            if (provider == null || provider == "openai" && !UsesChatGpt(StartInfo()))
             {
                 if (optional) return UseOriginal;
                 var original = StartInfo();
