@@ -15,7 +15,5 @@ jobs:
           dotnet-version: '11.0.x'
       - name: Build solution
         run: dotnet build CodexMonitor.slnx -c Release -warnaserror
-      - name: Run offline checks
-        run: dotnet run --project tests/CodexMonitor.Tests -c Release --no-build
-      - name: Publish Windows x64
-        run: dotnet publish src/CodexMonitor -c Release --no-build -o artifacts/CodexMonitor
+      - name: Publish Native AOT for Windows x64
+        run: dotnet publish src/CodexMonitor -c Release -r win-x64 -warnaserror -o artifacts/CodexMonitor

@@ -2,7 +2,6 @@ using System.Buffers;
 using System.Net;
 using System.Net.Http;
 using System.Net.WebSockets;
-using System.Security.Cryptography;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -11,15 +10,13 @@ using Microsoft.Extensions.Logging;
 
 namespace CodexMonitor;
 
-internal sealed class Gateway(MonitorState state, LocalIdentity identity, int port = Codex.Port, Uri? testUpstream = null, IWebProxy? testProxy = null) : IAsyncDisposable
+internal sealed class Gateway(MonitorState state, LocalIdentity identity, LocalClient client) : IAsyncDisposable
 {
-    private const string Prefix = "/backend-api/codex";
-    private readonly Uri _target = testUpstream is { IsLoopback: true } ? testUpstream : new Uri("https://chatgpt.com" + Prefix + "/");
+    internal static readonly Uri Target = new("https://chatgpt.com/backend-api/codex/");
     private readonly HttpClient _http = new(new SocketsHttpHandler
     {
         AllowAutoRedirect = false,
-        UseProxy = testUpstream == null || testProxy != null,
-        Proxy = testUpstream == null ? HttpClient.DefaultProxy : testProxy,
+        Proxy = HttpClient.DefaultProxy,
         UseCookies = false,
         ConnectTimeout = TimeSpan.FromSeconds(30),
         PooledConnectionLifetime = TimeSpan.FromMinutes(10),
@@ -27,14 +24,11 @@ internal sealed class Gateway(MonitorState state, LocalIdentity identity, int po
     })
     { Timeout = Timeout.InfiniteTimeSpan };
     private WebApplication? _app;
-    private readonly byte[] _access = Encoding.ASCII.GetBytes(identity.AccessKey);
     private static readonly HashSet<string> Hop = new(StringComparer.OrdinalIgnoreCase)
     {
         "Host","Connection","Proxy-Connection","Proxy-Authenticate","Proxy-Authorization","Keep-Alive","TE",
-        "Trailer","Transfer-Encoding","Upgrade","Expect",LocalIdentity.Header,"Accept-Encoding"
+        "Trailer","Transfer-Encoding","Upgrade","Expect","X-Codex-Monitor","Accept-Encoding"
     };
-
-    public int BoundPort => new Uri(_app!.Urls.Single()).Port;
 
     internal async Task StartAsync(CancellationToken token)
     {
@@ -45,33 +39,28 @@ internal sealed class Gateway(MonitorState state, LocalIdentity identity, int po
         {
             o.AddServerHeader = false;
             o.Limits.MaxRequestBodySize = null;
-            o.Listen(IPAddress.Loopback, port, l => { l.Protocols = HttpProtocols.Http1AndHttp2; l.UseHttps(identity.Certificate); });
+            o.Listen(IPAddress.Loopback, Codex.Port, l => { l.Protocols = HttpProtocols.Http1AndHttp2; l.UseHttps(identity.Certificate); });
         });
         _app = builder.Build();
         _app.UseWebSockets();
         _app.Run(Handle);
         await _app.StartAsync(token);
-        state.SetGateway(true);
     }
 
     private async Task Handle(HttpContext ctx)
     {
         var req = ctx.Request;
         // A browser cannot borrow the CLI credential. The proxy has no token store and no arbitrary destination.
-        if (req.Host.Host != "127.0.0.1" || req.Headers.ContainsKey("Origin") ||
-            !req.Headers.TryGetValue(LocalIdentity.Header, out var access) || access.Count != 1 ||
-            !CryptographicOperations.FixedTimeEquals(_access, Encoding.ASCII.GetBytes(access.ToString())))
+        if (req.Host.Host != "127.0.0.1" || req.Headers.ContainsKey("Origin"))
         { ctx.Response.StatusCode = 403; return; }
-        if (HttpMethods.IsHead(req.Method) && req.Path == "/monitor/ready")
-        {
-            ctx.Response.StatusCode = StatusCodes.Status204NoContent;
-            return;
-        }
-        if (!req.Path.StartsWithSegments(Prefix, out var path) || path.Value is not { Length: > 1 } raw ||
+        if (!req.Path.StartsWithSegments(LocalClient.Prefix, out var path) ||
+            !client.Authorized(ctx.Connection))
+        { ctx.Response.StatusCode = 403; return; }
+        if (path.Value is not { Length: > 1 } raw ||
             !raw[1..].All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '/') || raw.StartsWith("//", StringComparison.Ordinal))
         { ctx.Response.StatusCode = 404; return; }
 
-        var upstream = new Uri(_target, raw[1..] + req.QueryString.Value);
+        var upstream = new Uri(Target, raw[1..] + req.QueryString.Value);
         try
         {
             if (ctx.WebSockets.IsWebSocketRequest) await Socket(ctx, upstream);
@@ -142,7 +131,7 @@ internal sealed class Gateway(MonitorState state, LocalIdentity identity, int po
                 }
                 if (!json) events.Finish();
                 else if (WireEvent.Parse(single!.GetBuffer().AsMemory(0, (int)single.Length), true) is { } e)
-                    attempt.Event(e.Type, e.Id, e.Model, e.ErrorCode, e.Status);
+                    attempt.Event(e);
                 else attempt.End(Result.Unverified, "未知响应格式");
             }
             finally { ArrayPool<byte>.Shared.Return(buffer, true); }
@@ -173,7 +162,8 @@ internal sealed class Gateway(MonitorState state, LocalIdentity identity, int po
                     await dest.WriteAsync(prefix.AsMemory(count, read), ct);
                     count += read;
                 }
-                attempt.SetRequested(WireEvent.RequestModel(prefix, count, compression));
+                var request = WireEvent.RequestInfo(prefix, count, compression);
+                attempt.SetRequested(request.Model, request.Effort);
                 if (count == prefix.Length) await stream.CopyToAsync(dest, ct);
             }
             finally { ArrayPool<byte>.Shared.Return(prefix, true); }
@@ -183,7 +173,7 @@ internal sealed class Gateway(MonitorState state, LocalIdentity identity, int po
     private async Task Socket(HttpContext ctx, Uri upstream)
     {
         using var remote = new ClientWebSocket();
-        remote.Options.Proxy = _target.IsLoopback ? testProxy : HttpClient.DefaultProxy;
+        remote.Options.Proxy = HttpClient.DefaultProxy;
         remote.Options.CollectHttpResponseDetails = true;
         foreach (var kv in ctx.Request.Headers)
             if (!Skip(kv.Key) && !kv.Key.StartsWith("Content-", StringComparison.OrdinalIgnoreCase))
@@ -204,6 +194,7 @@ internal sealed class Gateway(MonitorState state, LocalIdentity identity, int po
         if (remote.HttpResponseHeaders != null) Headers(ctx, remote.HttpResponseHeaders);
         using var client = await ctx.WebSockets.AcceptWebSocketAsync(remote.SubProtocol);
         var monitor = new SocketObserver(state);
+        state.SocketOpened();
         var up = Pump(client, remote, monitor, true, lifetime.Token);
         var down = Pump(remote, client, monitor, false, lifetime.Token);
         var first = await Task.WhenAny(up, down);
@@ -211,7 +202,7 @@ internal sealed class Gateway(MonitorState state, LocalIdentity identity, int po
         lifetime.CancelAfter(TimeSpan.FromMilliseconds(500));
         try { await Task.WhenAll(up, down); }
         catch (Exception ex) when (ex is WebSocketException or OperationCanceledException or IOException) { }
-        finally { monitor.Finish(cancelled); }
+        finally { state.SocketClosed(); monitor.Finish(cancelled); }
     }
 
     private static async Task Pump(WebSocket from, WebSocket to, SocketObserver observer, bool outgoing, CancellationToken ct)

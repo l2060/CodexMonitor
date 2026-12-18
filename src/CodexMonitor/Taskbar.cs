@@ -1,8 +1,4 @@
 using System.Runtime.InteropServices;
-using System.Windows.Automation;
-using System.Windows.Interop;
-using System.Windows;
-
 namespace CodexMonitor;
 
 internal readonly record struct Placement(int X, int Y, int Width, int Height, double Scale)
@@ -26,25 +22,9 @@ internal static class Taskbar
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern nint FindWindowEx(nint parent, nint after, string cls, string? name);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(nint handle, out Bounds rect);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(nint handle);
-    [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
+    [DllImport("user32.dll")] internal static extern nint GetForegroundWindow();
     [DllImport("user32.dll")] private static extern uint GetDpiForWindow(nint handle);
-    [DllImport("user32.dll")] private static extern bool SetWindowPos(nint hwnd, nint order, int x, int y, int w, int h, uint flags);
-    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] private static extern nint GetStyle(nint handle, int index);
-    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] private static extern nint SetStyle(nint handle, int index, nint value);
     [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
-
-    public static void PreventFocus(Window window)
-    {
-        nint hwnd = new WindowInteropHelper(window).Handle;
-        const int WS_EX_TOOLWINDOW = 0x80, WS_EX_NOACTIVATE = 0x8000000;
-        SetStyle(hwnd, -20, GetStyle(hwnd, -20) | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE);
-    }
-
-    public static void Place(Window window, Placement p)
-    {
-        nint handle = new WindowInteropHelper(window).EnsureHandle();
-        SetWindowPos(handle, new nint(-1), p.X, p.Y, p.Width, p.Height, 0x0010 | 0x0200);
-    }
 
     internal static bool Covered()
     {
@@ -66,29 +46,71 @@ internal static class Taskbar
         int start = notif.Left, end = area.Left;
         double scale = GetDpiForWindow(hwnd) / 96d;
         if (scale <= 0 || area.Top < 0 || area.Bottom > GetSystemMetrics(1) + 2) return null;
-        var root = AutomationElement.FromHandle(hwnd);
-        var cache = new CacheRequest { AutomationElementMode = AutomationElementMode.None, TreeScope = TreeScope.Element };
-        cache.Add(AutomationElement.BoundingRectangleProperty);
-        cache.Add(AutomationElement.ClassNameProperty);
-        cache.Add(AutomationElement.IsOffscreenProperty);
-        AutomationElementCollection buttons;
-        using (cache.Activate())
-            buttons = root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
-        bool found = false;
-        foreach (AutomationElement button in buttons)
+        return MeasureButtons(hwnd, area, start, end, scale);
+    }
+
+    // UIAutomationClient.h, win-x64. Use the native COM interfaces without a
+    // reflection-based COM wrapper. Each acquired interface owns one reference.
+    [DllImport("ole32")] private static extern int CoInitializeEx(nint reserved, uint flags);
+    [DllImport("ole32")] private static extern void CoUninitialize();
+    [DllImport("ole32")] private static extern int CoCreateInstance(in Guid cls, nint outer, uint mode, in Guid iid, out nint obj);
+    [StructLayout(LayoutKind.Explicit, Size = 24)]
+    private struct Variant
+    {
+        [FieldOffset(0)] public ushort Type;
+        [FieldOffset(8)] public int Int32;
+    }
+
+    private static unsafe nint Method(nint obj, int slot) => (*(nint**)obj)[slot];
+    private static unsafe void Release(nint obj)
+    {
+        if (obj != 0) ((delegate* unmanaged[Stdcall]<nint, uint>)Method(obj, 2))(obj);
+    }
+
+    private static unsafe Placement? MeasureButtons(nint hwnd, Bounds area, int start, int end, double scale)
+    {
+        var cls = new Guid("ff48dba4-60ef-4201-aa87-54103eef594e");
+        var iid = new Guid("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee");
+        if (CoInitializeEx(0, 0) < 0) return null;
+        nint ui = 0, root = 0, condition = 0, buttons = 0;
+        try
         {
-            var b = button.Cached;
-            var rect = b.BoundingRectangle;
-            if (b.IsOffscreen || rect.IsEmpty || rect.Width < 1 || rect.Bottom <= area.Top || rect.Top >= area.Bottom) continue;
-            if (b.ClassName.StartsWith("SystemTray.", StringComparison.Ordinal))
-                start = Math.Min(start, (int)Math.Floor(rect.Left));
-            else if (rect.Left < notif.Left)
+            if (CoCreateInstance(cls, 0, 1, iid, out ui) < 0) return null;
+            // IUIAutomation.ElementFromHandle / CreatePropertyCondition, UIA_ButtonControlTypeId
+            var buttonType = new Variant { Type = 3, Int32 = 50000 };
+            if (((delegate* unmanaged[Stdcall]<nint, nint, nint*, int>)Method(ui, 6))(ui, hwnd, &root) < 0 || root == 0 ||
+                ((delegate* unmanaged[Stdcall]<nint, int, Variant, nint*, int>)Method(ui, 23))(ui, 30003, buttonType, &condition) < 0)
+                return null;
+            // IUIAutomationElement.FindAll(TreeScope_Descendants), IUIAutomationElementArray.Length
+            int count;
+            if (((delegate* unmanaged[Stdcall]<nint, int, nint, nint*, int>)Method(root, 6))(root, 4, condition, &buttons) < 0 ||
+                buttons == 0 || ((delegate* unmanaged[Stdcall]<nint, int*, int>)Method(buttons, 3))(buttons, &count) < 0) return null;
+            int tray = start;
+            for (int i = 0; i < count; i++)
             {
-                found = true;
-                end = Math.Max(end, (int)Math.Ceiling(rect.Right));
+                nint button = 0, name = 0;
+                try
+                {
+                    if (((delegate* unmanaged[Stdcall]<nint, int, nint*, int>)Method(buttons, 4))(buttons, i, &button) < 0 || button == 0) continue;
+                    // CurrentIsOffscreen, CurrentBoundingRectangle and CurrentClassName
+                    int hidden;
+                    Bounds rect;
+                    if (((delegate* unmanaged[Stdcall]<nint, int*, int>)Method(button, 38))(button, &hidden) < 0 || hidden != 0 ||
+                        ((delegate* unmanaged[Stdcall]<nint, Bounds*, int>)Method(button, 43))(button, &rect) < 0 ||
+                        rect.Right <= rect.Left || rect.Bottom <= area.Top || rect.Top >= area.Bottom ||
+                        ((delegate* unmanaged[Stdcall]<nint, nint*, int>)Method(button, 30))(button, &name) < 0) continue;
+                    if (name != 0 && Marshal.PtrToStringBSTR(name).StartsWith("SystemTray.", StringComparison.Ordinal))
+                        start = Math.Min(start, rect.Left);
+                    else if (rect.Left < tray) end = Math.Max(end, rect.Right);
+                }
+                finally { if (name != 0) Marshal.FreeBSTR(name); Release(button); }
             }
+            return end == area.Left ? null : Placement.Fit(end, start, area.Top, area.Bottom, scale);
         }
-        if (!found) return null;
-        return Placement.Fit(end, start, area.Top, area.Bottom, scale);
+        finally
+        {
+            Release(buttons); Release(condition); Release(root); Release(ui);
+            CoUninitialize();
+        }
     }
 }

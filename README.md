@@ -1,89 +1,58 @@
 # Codex Monitor
 
-在 Windows 11 主任务栏右侧查看 Codex CLI 的剩余额度、重置倒计时、模型标识和最近 20 次请求的完成情况。网关与 WPF 面板在同一个程序中运行，使用内存保存历史。
-
-![浅色与深色界面，使用模拟请求数据](docs/images/preview.png)
+在 Windows 11 主任务栏查看 Codex 的剩余额度、重置倒计时和最近 20 次请求的模型比对结果。网关与 Win32 任务栏面板运行在同一程序中。
 
 ## 开始使用
 
-面向 Windows x64、.NET 11 和使用 ChatGPT 登录的 Codex CLI。在本机验证的 CLI 版本为 0.178.0。发布包使用现有的 .NET Desktop Runtime 和 ASP.NET Core Runtime 11，不包含完整的 .NET 运行时。可通过 `dotnet --list-runtimes` 查看。
+适用于 Windows 11 x64 和已用 ChatGPT 登录的 Codex CLI。Native AOT 发布的 EXE 可独立运行，无需另装 .NET。本机验证使用 Codex CLI 0.178.0。
 
-企业管理的设备如遇安全软件拦截，请将源码和发布包交给 IT 审核。获准使用后按以下步骤操作。
+1. 结束旧 Codex 会话，启动 `CodexMonitor.exe`。双击面板或托盘图标，等详情页显示“网关已就绪”。
+2. 完全退出并重开终端应用。Windows Terminal 或 IDE 的旧进程可能仍持有原环境，只开新标签页可能无效。
+3. 在同一 Windows 用户的普通或管理员终端中，切到任意项目目录，直接输入 `codex`。发送消息后查看请求型号、思考强度、模型比对结果及用量。
+4. 先结束使用网关的会话，再右键面板或托盘图标选择“退出”。重开终端后使用原来的连接设置。
 
-1. 把 `CodexMonitor.exe` 放到固定目录再打开。右键任务栏面板或通知区数字图标，选择“注册 PowerShell 环境”。默认不注册。
-2. 新开一个 PowerShell 7 控制台窗口，照常输入 `codex`。网关不在运行时直接使用原版 CLI，不启动监控工具。就绪时还会做本机 HTTPS 鉴权检查，探测超时为 800 毫秒。失败时回到原版 CLI。管道输入直接交给原版 CLI。
-3. 右键选择已勾选的“取消注册 PowerShell 环境”，只移除本工具追加的配置块。新开的终端恢复原命令。右键“退出”只结束本次监控，保留注册状态。移动程序或卸载前请先取消注册。
+无需额外启动器、命令行参数或指定终端。程序不注册 PATH、不修改 PowerShell 配置、Windows 证书库或系统代理。已运行的会话不会自动切换地址。网关退出后，仍在运行的会话可能中断。
 
-集成仅针对当前用户的 PowerShell 7 控制台 `$PROFILE.CurrentUserCurrentHost`。如果文档目录由 OneDrive 管理，配置文件可能会同步。注册不包含密钥。已有同名函数或别名时不覆盖它。已签名的文件、被手动编辑的集成块不会自动改写。请在菜单项切换后使用新终端，不要重复加载整个配置文件。
+## 临时设置和恢复
 
-启动检查只确认本机网关可用。已交给 CLI 的命令不自动重试，避免重复执行。如果会话中途网关退出，使用 `codex.ps1` 从已安装的 npm 入口手动直连，或退出监控后重新启动会话。
-
-### 可选的独立启动入口
-
-未注册 PowerShell 时仍可点击“复制启动命令”或在发布目录使用下面的脚本。该入口会在需要时启动监控程序。
-
-```powershell
-.\codex-mon.cmd
-```
-
-指定项目目录时使用 `-C`。下面的路径是示例。
-
-```powershell
-.\codex-mon.cmd -C "D:\my-project"
-```
-
-只有发往本机网关的模型请求会进入历史。已运行的 CLI 会话不会被自动接管。额度是当前账号的整体用量，不局限于本机代理的请求。
-
-监控入口每次启动时只读解析当前机器的 `$CODEX_HOME/config.toml`（默认在用户目录的 .codex 下），沿用其中的 `model_provider` 名称。只在当前 CLI 子进程临时指定该提供商的本机地址和本地认证头，并使用 `--no-daemon`。退出前请先结束受监控的会话。
-
-支持名称由字母、数字、下划线或短横线构成、使用 ChatGPT 登录且指向默认官方服务的自定义提供商。若使用内置 openai、第三方地址、额外认证或自定义头、显式 profile 或不兼容配置，会保留原版 CLI 路径，模型比对和历史不生效。每台主机都应独立选择是否注册。
-
-HTTP 和 WebSocket 出站共享 .NET 默认代理。请先连接 VPN 或配置 Windows 代理，再启动监控工具。只设置在某个终端里的 HTTPS_PROXY、ALL_PROXY、NO_PROXY 等变量需要由监控进程继承。换代理后建议重启工具。按应用分流时，需确认监控进程也在所需的 VPN 路由规则内。
-
-`X-Codex-Monitor` 用于本地入口鉴权，转发前会被移除。监控程序不会承诺网络特征与原版直连相同。
+- 网关监听成功后，程序临时修改当前用户的 `CODEX_CA_CERTIFICATE` 和 `$CODEX_HOME/config.toml`。默认配置文件为 `%USERPROFILE%\.codex\config.toml`。所有使用这份配置的新进程都可能受影响。不要在监控期间同步这条本机地址到其他设备。
+- 正常退出时会撤销带本次标记的地址，保留其他配置改动。用户证书变量仍为程序写入的值时才会恢复原值。已有的终端进程会保留自己的环境副本。
+- **若程序被强制结束，请重新打开 Codex Monitor，再从托盘正常退出。** 恢复记录保存在 `%LOCALAPPDATA%\CodexMonitor\route.bin`。恢复前请勿删除该目录。若提示恢复失败，请检查文件权限和带 `# CodexMonitor` 标记的配置行。
+- 适用于内置 `openai` 或使用相同官方 ChatGPT 服务的兼容自定义提供商。启动时检测到 API 密钥、显式 profile、已有自定义服务地址或无法安全修改的配置时，程序会拒绝接管。终端应使用同一套 Codex 安装和配置。项目级配置、其他账号或终端自己的环境变量可能覆盖接入设置。
+- 已有其他共享 App Server 占用默认套接字时，程序会提示并重试。请先正常退出原有服务和会话。代理或 VPN 需要允许本机回环连接，并允许 Codex Monitor 访问上游。
 
 ## 面板读法
 
+- **登录账号**在详情页顶部显示当前 Codex 登录邮箱，悬停可查看完整地址。切换账号后点击“刷新额度”可同时刷新账号和额度。
 - **余量**显示服务器返回的可用百分比。有两个窗口时，默认选剩余百分比较低的窗口，详情同时显示另一个窗口。额度每 4 分钟刷新一次，失败时保留旧值并提示待更新。倒计时到零会重新查询，程序不会自行重置额度。
-- **模型**显示本次请求的模型，左键双击任务栏面板或托盘图标展开查看返回值，再次双击收起。悬停及单击不会弹窗，右键打开菜单。对勾表示两个标识完全一致，等号表示返回标识增加了日期版本后缀，感叹号表示不同，横线表示缺少证据。将指针停在详情中的模型名上可查看完整标识和首事件耗时。只能验证服务端声明的模型标识。
+- **模型**显示请求型号和思考强度。型号一致时仅标记“模型一致”，不一致时用黄色列出返回型号。左键双击面板或托盘图标展开详情，再次双击收起。点击右上角关闭按钮、按 Esc 或点击窗外均可收起详情。点击内容区不会关闭。右键菜单跟随系统浅色或深色主题，点击菜单外部或按 Esc 可收起。对勾表示两个标识完全一致，等号表示返回标识增加了日期版本后缀，感叹号表示不同，横线表示缺少证据。将指针停在详情中的模型名上可查看完整标识和首事件耗时。只能验证服务端声明的模型标识。
 - **历史**按结束时间排列，最右是最新一次。悬停不同色块切换详情。青绿色为正常完成，橙色为较慢、限流或未完成，红色为失败或断流，灰色为取消或无法确认。模型比对与响应状态独立显示。
 - **健康度**按完成数除以可判定样本数计算。慢响应仍计成功。预热、主动取消、不可判定样本不计入分母。一次对话的工具循环和重试可能对应多次请求。首次输出或没有输出时的首事件耗时达到 5 秒会标为慢。
-- **任务栏**使用不抢焦点的无边框窗口，仅在按钮与系统通知区之间有空间时显示。Windows 不为它保留专用位置。窗口变化、缩放和资源管理器重启后会重新测量，布局更新可能短暂滞后。右键可临时切换“仅使用托盘图标”。
+- **任务栏**使用不抢焦点的无边框窗口，仅在按钮与系统通知区之间有空间时显示。Windows 不为它保留专用位置。窗口变化、缩放和资源管理器重启后会重新测量，布局更新可能短暂滞后。型号固定显示在第二行。第一行空间足够时显示并发数，完整并发数也可在详情页查看。右键可临时切换“仅使用托盘图标”。
+
+## Token 与费用
+
+单次请求的输入、缓存命中、输出和推理数量来自服务端 `usage`。缓存命中和写入已计入输入，推理已计入输出。总用量为输入加输出。未返回用量时显示横线。速度以输出 token 除以整次请求的秒数计算，包含等待时间。
+
+将鼠标停在用量区可查看费率、缓存命中率和写入量。“本次启动”累计本进程观察到的用量，包含已移出最近 20 条历史的请求。退出后清零。若部分型号或服务档位没有可核对的价格，合计会标为“部分估算”。
+
+费用按返回模型匹配 [OpenAI API 价格表](https://developers.openai.com/api/docs/pricing/)和[缓存规则](https://developers.openai.com/api/docs/guides/prompt-caching/)，使用 2026-12-18 的静态美元单价。未回传服务档位时按标准价估算。未计入工具、区域附加费和订阅优惠。该金额只用于比较 API 成本，ChatGPT 订阅实际消耗请查看账号额度或账单。
 
 ## 本机数据与网络
 
-- 只监听 `https://127.0.0.1:17890`，上游固定为 `https://chatgpt.com/backend-api/codex/`。只适用于 OpenAI 第一方推理。端口不可用时会显示网关离线。不要同时运行其他占用该端口的服务。
-- 本地入口使用 HTTPS 和独立的随机访问密钥。证书私钥和访问密钥通过当前 Windows 用户的 DPAPI 保护，保存于 `%LOCALAPPDATA%\CodexMonitor\identity.bin`。同目录的 PEM 供启动的 CLI 验证本地连接。没有向 Windows 根证书库添加证书。
-- 通过子进程环境设置 `CODEX_CA_CERTIFICATE`、`NO_PROXY` 和本地访问密钥。不会永久修改环境变量、用户的 `config.toml`、系统代理或默认 CLI。网关在内存中处理授权头、提示词和响应内容，向上游转发 Codex 凭据，移除本地密钥头，不落盘记录请求正文、答案、授权头和历史。Codex CLI 自身的数据保留设置不受影响。
-- 通过短时运行 `codex app-server --stdio` 查询 `account/rateLimits/read`。程序自身不读取 CLI 的凭据文件。开机启动默认关闭，只有用户从菜单启用才写入当前用户的 Run 启动项。
-- HTTP 只观察请求前 128 KiB 的模型元数据，SSE 单事件和 WebSocket 单条消息的观察缓冲上限约为 4 MiB。超出范围时仍转发数据，可能无法比对模型或确认状态。
-- 移除工具前，如启用了开机启动，先在菜单中取消勾选。退出后可删除解压目录和上述专用本机数据目录。
+仅监听 `https://127.0.0.1:17890`，上游固定为 `https://chatgpt.com/backend-api/codex/`。网关会在内存中处理授权头、提示词和响应内容，不保存这些内容或请求历史。Codex 自身的数据保留设置仍然生效。
 
-## 仓库结构
+本地证书私钥和恢复记录由当前用户的 DPAPI 保护。公有证书 PEM 和本地身份文件保存在 `%LOCALAPPDATA%\CodexMonitor`。程序通过已登录的 CLI 查询额度。开机启动默认关闭，如已启用，卸载前在菜单中取消勾选。
 
-| 目录 | 内容 |
-|---|---|
-| [src/CodexMonitor](src/CodexMonitor) | WPF 任务栏面板、网关和 PowerShell 集成 |
-| [tests/CodexMonitor.Tests](tests/CodexMonitor.Tests) | 离线检查、回环测试和预览图生成工具 |
-| [docs](docs/architecture.md) | 运行机制、权限说明和界面截图 |
-| [.github/workflows](.github/workflows/build.yml) | Windows 构建、离线检查和发布验证 |
+详见[运行机制与权限说明](docs/architecture.md)。
 
-## 构建与验证
+## 构建
 
-在源码目录安装 .NET 11 SDK 并使用 Windows x64 环境。NuGet 依赖包括处理压缩数据的 ZstdSharp.Port 和只读解析配置的 Tomlyn。
+构建需要 .NET 11 SDK。原生发布还需要 Visual Studio 的 C++ 桌面开发工具和 Windows SDK。在仓库根目录执行以下命令。
 
 ```powershell
 dotnet build CodexMonitor.slnx -c Release -warnaserror
-dotnet run --project tests/CodexMonitor.Tests -c Release --no-build
-dotnet publish src/CodexMonitor -c Release --no-build -o artifacts\CodexMonitor
+dotnet publish src/CodexMonitor -c Release -r win-x64 -o artifacts\CodexMonitor
 ```
 
-以上命令从仓库根目录执行，只运行离线检查。可在第二条命令末尾追加 `--` 和测试参数。`--visual` 额外生成预览图。以下测试需要对应的本地运行权限。
-
-| 参数 | 验证内容 |
-|---|---|
-| `--desktop` | 读取当前主任务栏边界并通过已登录的 Codex 查询真实额度 |
-| `--gateway` | 打开临时回环端口，以本地模拟上游验证 TLS、鉴权、HTTP、SSE 和 WebSocket |
-| `--gateway --cli` | 额外启动本机 Codex CLI，使用隔离的临时目录和模拟凭据测试两种传输，不发送真实推理请求 |
-
-实现参考 [Codex App Server](https://learn.chatgpt.com/docs/app-server)、[ChatGPT 网关接入](https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway)、[WebSocket 模式](https://developers.openai.com/api/docs/guides/websocket-mode)和[流式事件](https://developers.openai.com/api/reference/resources/responses/streaming-events)。
+发布目录中的 `CodexMonitor.exe` 可直接运行。常规 Debug 构建支持 Visual Studio 调试，`dotnet publish` 默认启用 Native AOT。

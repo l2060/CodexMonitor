@@ -2,28 +2,31 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net11.0-windows</TargetFramework>
-    <UseWPF>true</UseWPF>
-    <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>disable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>monitor.ico</ApplicationIcon>
     <AssemblyName>CodexMonitor</AssemblyName>
     <Version>1.2.1</Version>
     <Product>Codex Monitor</Product>
     <Description>Codex 任务栏监控</Description>
-    <PublishSingleFile>true</PublishSingleFile>
-    <SelfContained>false</SelfContained>
+    <PublishAot>true</PublishAot>
+    <CopyOutputSymbolsToPublishDirectory>false</CopyOutputSymbolsToPublishDirectory>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
-    <EnableSingleFileAnalyzer>false</EnableSingleFileAnalyzer>
+    <OptimizationPreference>Size</OptimizationPreference>
     <DebugType>embedded</DebugType>
   </PropertyGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <PackageReference Include="ZstdSharp.Port" Version="0.9.1" />
+    <PackageReference Include="System.Drawing.Common" Version="11.0.1" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="11.0.1" />
     <PackageReference Include="Tomlyn" Version="0.19.0" />
-    <InternalsVisibleTo Include="CodexMonitor.Tests" />
-    <Content Include="codex-mon.cmd" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
   </ItemGroup>
+  <Target Name="ExcludeIisModule" AfterTargets="ComputeResolvedFilesToPublishList">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(Filename)%(Extension)' == 'aspnetcorev2_inprocess.dll'" />
+    </ItemGroup>
+  </Target>
 </Project>

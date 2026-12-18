@@ -6,7 +6,7 @@ namespace CodexMonitor;
 
 // No user text, headers or tool arguments are retained by the state model.
 internal readonly record struct WireEvent(string Type, string Lane, string? Id, string? Model,
-    string? ErrorCode, int? Status, bool Warmup)
+    string? ErrorCode, int? Status, bool Warmup, string? Effort = null, TokenUsage? Usage = null)
 {
     public bool Terminal => Type is "response.completed" or "response.failed" or "response.incomplete"
         or "response.cancelled" or "response.canceled" or "error";
@@ -15,19 +15,30 @@ internal readonly record struct WireEvent(string Type, string Lane, string? Id, 
     public static string? ModelId(string? s) => s is { Length: > 0 and <= 128 } &&
         s.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.' or ':' or '/') ? s : null;
 
-    // A large prompt may span many frames. Stop after the top-level model instead of buffering it all.
-    internal static string? RequestModel(ReadOnlySpan<byte> bytes)
+    // Never infer effort from instructions or tool arguments embedded in the request.
+    private static (string? Model, string? Effort) RequestInfo(ReadOnlySpan<byte> bytes)
     {
+        string? model = null, effort = null;
         try
         {
             var reader = new Utf8JsonReader(bytes, false, default);
+            bool reasoning = false;
             while (reader.Read())
-                if (reader.TokenType == JsonTokenType.PropertyName && reader.CurrentDepth == 1 &&
-                    reader.ValueTextEquals("model"u8) && reader.Read() && reader.TokenType == JsonTokenType.String)
-                    return ModelId(reader.GetString());
+            {
+                if (reader.TokenType != JsonTokenType.PropertyName) continue;
+                if (reader.CurrentDepth == 1) reasoning = reader.ValueTextEquals("reasoning"u8);
+                bool isModel = reader.CurrentDepth == 1 && reader.ValueTextEquals("model"u8);
+                bool isEffort = (reader.CurrentDepth == 2 && reasoning && reader.ValueTextEquals("effort"u8)) ||
+                    (reader.CurrentDepth == 1 && reader.ValueTextEquals("reasoning_effort"u8));
+                if ((!isModel && !isEffort) || !reader.Read() || reader.TokenType != JsonTokenType.String ||
+                    reader.ValueSpan.Length > 128) continue;
+                if (isModel) model = ModelId(reader.GetString());
+                else effort = ModelId(reader.GetString());
+                if (model != null && effort != null) break;
+            }
         }
         catch (JsonException) { }
-        return null;
+        return (model, effort);
     }
 
     // Inspect only unambiguous metadata from an oversized WebSocket message.
@@ -58,12 +69,12 @@ internal readonly record struct WireEvent(string Type, string Lane, string? Id, 
             }
         }
         catch (JsonException) { return null; }
-        return type == null ? null : new(type, lane, id, model, null, null, warmup);
+        return type == null ? null : new(type, lane, id, model, null, null, warmup, warmup || type != "response.create" ? null : RequestInfo(bytes).Effort);
     }
 
-    internal static string? RequestModel(byte[] bytes, int length, string compression)
+    internal static (string? Model, string? Effort) RequestInfo(byte[] bytes, int length, string compression)
     {
-        if (string.IsNullOrEmpty(compression) || compression == "identity") return RequestModel(bytes.AsSpan(0, length));
+        if (string.IsNullOrEmpty(compression) || compression == "identity") return RequestInfo(bytes.AsSpan(0, length));
         try
         {
             using var src = new MemoryStream(bytes, 0, length, false);
@@ -75,23 +86,35 @@ internal readonly record struct WireEvent(string Type, string Lane, string? Id, 
                 "deflate" => new ZLibStream(src, CompressionMode.Decompress),
                 _ => null
             };
-            if (decoded == null) return null;
-            byte[] dst = ArrayPool<byte>.Shared.Rent(128 * 1024);
+            if (decoded == null) return default;
+            const int limit = 4 * 1024 * 1024;
+            byte[] dst = ArrayPool<byte>.Shared.Rent(64 * 1024);
             try
             {
                 int len = 0;
-                while (len < dst.Length)
+                while (len < limit)
                 {
-                    int n = decoded.Read(dst, len, Math.Min(8192, dst.Length - len));
+                    if (len == dst.Length)
+                    {
+                        var meta = RequestInfo(dst.AsSpan(0, len));
+                        if (meta.Model != null && meta.Effort != null) return meta;
+                        var larger = ArrayPool<byte>.Shared.Rent(Math.Min(limit, len * 2));
+                        dst.AsSpan(0, len).CopyTo(larger);
+                        ArrayPool<byte>.Shared.Return(dst, true);
+                        dst = larger;
+                    }
+                    int n;
+                    try { n = decoded.Read(dst, len, Math.Min(limit, dst.Length) - len); }
+                    catch (Exception e) when (e is InvalidDataException or IOException or ZstdException) { break; }
                     if (n == 0) break;
                     len += n;
-                    if (RequestModel(dst.AsSpan(0, len)) is { } model) return model;
                 }
+                return RequestInfo(dst.AsSpan(0, len));
             }
             finally { ArrayPool<byte>.Shared.Return(dst, clearArray: true); }
         }
         catch (Exception e) when (e is InvalidDataException or IOException or ZstdException or ArgumentException) { }
-        return null;
+        return default;
     }
 
     public static WireEvent? Parse(ReadOnlyMemory<byte> bytes, bool nonStreaming = false)
@@ -115,13 +138,16 @@ internal readonly record struct WireEvent(string Type, string Lane, string? Id, 
                 };
             }
             if (kind == null) return null;
+            var metadata = kind == "response.create" ? root : r;
             var error = Child(root, "error");
             var status = Child(root, "status");
             return new(kind, Str(root, "stream_id") ?? "", Str(r, "id") ?? Str(root, "response_id"),
-                ModelId(Str(kind == "response.create" ? root : r, "model")),
+                ModelId(Str(metadata, "model")),
                 Str(error, "code") ?? Str(Child(r, "error"), "code") ?? Str(error, "type") ?? Str(root, "code"),
                 status.ValueKind == JsonValueKind.Number && status.TryGetInt32(out int n) ? n : null,
-                Child(root, "generate").ValueKind == JsonValueKind.False);
+                Child(root, "generate").ValueKind == JsonValueKind.False,
+                ModelId(Str(Child(metadata, "reasoning"), "effort") ?? Str(metadata, "reasoning_effort")),
+                TokenUsage.Parse(r));
         }
         catch (JsonException) { return null; }
 
@@ -178,7 +204,7 @@ internal sealed class SseReader(Attempt attempt)
         var bytes = _data.GetBuffer().AsMemory(0, (int)_data.Length);
         if (WireEvent.Parse(bytes) is { } e)
         {
-            if (e.Relevant) attempt.Event(e.Type, e.Id, e.Model, e.ErrorCode, e.Status);
+            if (e.Relevant) attempt.Event(e);
         }
         else if (!bytes.Span.SequenceEqual("[DONE]"u8)) attempt.ObservationLost = true;
         _data.SetLength(0);
@@ -220,7 +246,7 @@ internal sealed class SocketObserver(MonitorState state)
             {
                 if (e.Type != "response.create") return;
                 if (!_lanes.TryGetValue(e.Lane, out var queue)) _lanes.Add(e.Lane, queue = new());
-                queue.Enqueue(new(e.Warmup ? null : state.Begin(Transport.WebSocket, e.Model)));
+                queue.Enqueue(new(e.Warmup ? null : state.Begin(Transport.WebSocket, e.Model, e.Effort)));
                 return;
             }
             if (!e.Relevant) return;
@@ -233,7 +259,7 @@ internal sealed class SocketObserver(MonitorState state)
             }
             slot.Id ??= e.Id;
             if (truncated && e.Terminal) slot.Attempt?.End(Result.Unverified, "结束事件过大");
-            else slot.Attempt?.Event(e.Type, e.Id, e.Model, e.ErrorCode, e.Status);
+            else slot.Attempt?.Event(e);
             if (e.Terminal)
             {
                 seq.Dequeue();

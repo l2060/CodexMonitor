@@ -40,7 +40,7 @@ internal sealed class QuotaService(MonitorState state)
     }
 
     // Use Codex's signed-in session without opening its credentials file.
-    internal static async Task<QuotaSnapshot> ReadAsync(CancellationToken stop)
+    private async Task<QuotaSnapshot> ReadAsync(CancellationToken stop)
     {
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(stop);
         budget.CancelAfter(TimeSpan.FromSeconds(30));
@@ -57,11 +57,22 @@ internal sealed class QuotaService(MonitorState state)
         var discard = proc.StandardError.BaseStream.CopyToAsync(Stream.Null, ct);
         try
         {
-            await Send(new { id = 1, method = "initialize", @params = new { clientInfo = new { name = "codex_monitor", title = "Codex Monitor", version = "1.0.0" } } });
+            await Send("""{"id":1,"method":"initialize","params":{"clientInfo":{"name":"codex_monitor","title":"Codex Monitor","version":"1.0.0"}}}""");
             using var init = await Receive(1);
-            await Send(new { method = "initialized", @params = new { } });
-            await Send(new { id = 2, method = "account/rateLimits/read", @params = new { excludeResetCreditDetails = true } });
-            using var limits = await Receive(2);
+            await Send("""{"method":"initialized","params":{}}""");
+            await Send("""{"id":2,"method":"account/read","params":{"refreshToken":false}}""");
+            try
+            {
+                using var account = await Receive(2);
+                state.SetAccount(AccountName(account.RootElement.GetProperty("result")));
+            }
+            catch (InvalidDataException)
+            {
+                // Older servers can still provide quota even if account/read is unavailable.
+                state.SetAccount(null);
+            }
+            await Send("""{"id":3,"method":"account/rateLimits/read","params":{"excludeResetCreditDetails":true}}""");
+            using var limits = await Receive(3);
             return Parse(limits.RootElement.GetProperty("result"));
         }
         finally
@@ -74,7 +85,7 @@ internal sealed class QuotaService(MonitorState state)
             try { await discard; } catch (Exception e) when (e is IOException or OperationCanceledException) { }
         }
 
-        Task Send(object obj) => proc.StandardInput.WriteLineAsync(JsonSerializer.Serialize(obj).AsMemory(), ct);
+        Task Send(string message) => proc.StandardInput.WriteLineAsync(message.AsMemory(), ct);
         async Task<JsonDocument> Receive(int id)
         {
             while (await proc.StandardOutput.ReadLineAsync(ct) is string line)
@@ -91,6 +102,23 @@ internal sealed class QuotaService(MonitorState state)
             }
             throw new InvalidDataException();
         }
+    }
+
+    private static string? AccountName(JsonElement result)
+    {
+        if (result.ValueKind != JsonValueKind.Object || !result.TryGetProperty("account", out var account)) return null;
+        if (account.ValueKind == JsonValueKind.Null) return "未登录";
+        if (account.ValueKind != JsonValueKind.Object) return null;
+        if (account.TryGetProperty("email", out var email) && email.ValueKind == JsonValueKind.String &&
+            !string.IsNullOrWhiteSpace(email.GetString())) return email.GetString()!.Trim();
+        return account.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String
+            ? type.GetString() switch
+            {
+                "apiKey" => "API Key",
+                "chatgpt" => "ChatGPT（未提供邮箱）",
+                "amazonBedrock" => "Amazon Bedrock",
+                _ => null
+            } : null;
     }
 
     internal static QuotaSnapshot Parse(JsonElement result)

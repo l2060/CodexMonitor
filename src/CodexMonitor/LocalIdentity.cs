@@ -5,30 +5,27 @@ using System.Security.Cryptography.X509Certificates;
 namespace CodexMonitor;
 
 // A private, single-purpose issuer is created in memory and discarded after signing
-// one loopback leaf. No roots are installed in Windows. Only the launched CLI sees the PEM.
-internal sealed class LocalIdentity(X509Certificate2 certificate, string root, string accessKey) : IDisposable
+// one loopback leaf. No roots are installed in Windows. Codex loads the public PEM through its own environment.
+internal sealed class LocalIdentity(X509Certificate2 certificate, string root) : IDisposable
 {
-    internal const string Header = "X-Codex-Monitor";
-    internal const string KeyVariable = "CODEX_MONITOR_ACCESS";
     internal static readonly string Folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CodexMonitor");
     private static string FileName => Path.Combine(Folder, "identity.bin");
     public X509Certificate2 Certificate { get; } = certificate;
     public string Root { get; } = root;
-    public string AccessKey { get; } = accessKey;
     public void Dispose() => Certificate.Dispose();
 
-    private sealed record Data(byte[] Pfx, string Root, string AccessKey);
+    internal sealed record Data(byte[] Pfx, string Root);
 
     internal static LocalIdentity Read()
     {
         byte[] bytes = ProtectedData.Unprotect(File.ReadAllBytes(FileName), null, DataProtectionScope.CurrentUser);
         try
         {
-            var data = JsonSerializer.Deserialize<Data>(bytes) ?? throw new CryptographicException();
+            var data = JsonSerializer.Deserialize(bytes, StorageJson.Default.Data) ?? throw new CryptographicException();
             // Windows Schannel needs a key container for the server handshake. Omitting
             // PersistKeySet lets Windows remove it when the certificate is disposed.
             var leaf = X509CertificateLoader.LoadPkcs12(data.Pfx, null, X509KeyStorageFlags.UserKeySet);
-            return new(leaf, data.Root, data.AccessKey);
+            return new(leaf, data.Root);
         }
         finally { CryptographicOperations.ZeroMemory(bytes); }
     }
@@ -63,9 +60,8 @@ internal sealed class LocalIdentity(X509Certificate2 certificate, string root, s
         req.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection { new Oid("1.3.6.1.5.5.7.3.1") }, false));
         using var cert = req.Create(issuer, now.AddHours(-6), now.AddDays(360), RandomNumberGenerator.GetBytes(16));
         using var leaf = cert.CopyWithPrivateKey(key);
-        var data = new Data(leaf.Export(X509ContentType.Pfx), issuer.ExportCertificatePem(),
-            Convert.ToHexString(RandomNumberGenerator.GetBytes(32)));
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(data);
+        var data = new Data(leaf.Export(X509ContentType.Pfx), issuer.ExportCertificatePem());
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(data, StorageJson.Default.Data);
         try
         {
             File.WriteAllBytes(FileName + ".new", ProtectedData.Protect(bytes, null, DataProtectionScope.CurrentUser));
@@ -75,9 +71,8 @@ internal sealed class LocalIdentity(X509Certificate2 certificate, string root, s
         return Read();
     }
 
-    public string TrustBundle()
+    public string TrustBundle(string? current)
     {
-        string? current = Environment.GetEnvironmentVariable("CODEX_CA_CERTIFICATE") ?? Environment.GetEnvironmentVariable("SSL_CERT_FILE");
         string pem = Root + "\n";
         if (!string.IsNullOrWhiteSpace(current))
         {
